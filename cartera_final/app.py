@@ -54,6 +54,11 @@ from filios_core.fifo import (
 )
 from filios_core.fifo.chrono import sort_movimientos_fifo_chrono
 from filios_core.util import safe_get as _safe_get, to_float as _to_float
+from filios_core.catalog_meta import (
+    CATALOG_META_COLUMNS,
+    collect_catalog_label_pool,
+    normalize_catalog_meta,
+)
 from filios_core.isin import (
     _catalog_origen_requires_isin,
     _fifo_resolve_isin_row,
@@ -64,15 +69,34 @@ from filios_core.isin import (
     _looks_like_isin,
     _norm_isin_field,
     _resolve_movimiento_isin,
+    get_instrument_catalog_row,
     lookup_ticker_yahoo_by_isin,
+    upsert_instrument_catalog,
 )
 
 # Versión visible en PC y add-on. Al publicar el add-on, actualizar también cartera_final/config.yaml.
-APP_VERSION = "1.0.41"
+APP_VERSION = "1.0.42"
 
 
 
 _MADRID_TZ = ZoneInfo("Europe/Madrid")
+
+
+def ayuda(texto: str, *, key: str | None = None) -> None:
+    """
+    ? nativo de Streamlit (tooltip `help=`), como en métricas / Ejercicio fiscal.
+    `key` se ignora (compatibilidad con llamadas existentes).
+    """
+    # Cuerpo mínimo para que Streamlit dibuje el icono ? junto al texto.
+    st.markdown("\u200b", help=texto)
+
+
+def titulo_con_ayuda(titulo: str, texto: str, *, key: str | None = None, nivel: str = "subheader") -> None:
+    """Título de sección con ? nativo (help=), no popover."""
+    if nivel == "header":
+        st.header(titulo, help=texto)
+    else:
+        st.subheader(titulo, help=texto)
 
 
 def _now_madrid_iso() -> str:
@@ -1052,7 +1076,8 @@ def _yahoo_symbol_for_history_lookup(key: str) -> str:
 
 def get_universe_instruments_table() -> pd.DataFrame:
     """
-    Instrumentos distintos por ticker_Yahoo en acciones, fondos y criptos, con ISIN desde instrument_catalog.
+    Instrumentos distintos por ticker_Yahoo en acciones, fondos y criptos,
+    con ISIN y metadatos de presentación desde instrument_catalog.
     """
     _init_instrument_catalog()
     by_yahoo: dict[str, dict] = {}
@@ -1063,14 +1088,32 @@ def get_universe_instruments_table() -> pd.DataFrame:
         cat = get_ticker_catalog_criptos(df) if label == "Criptos" else get_ticker_catalog(df)
         if cat.empty:
             return
+        # Catálogo de metadatos: sin puts/calls (no se clasifican ni se listan aquí).
+        if label == "Acciones" and "positionType" in cat.columns:
+            _pt = cat["positionType"].astype(str).str.strip().str.lower()
+            cat = cat[~_pt.isin(["putoption", "calloption"])].copy()
+            if cat.empty:
+                return
         for _, r in cat.iterrows():
             y = str(r.get("ticker_Yahoo") or "").strip()
             if not y:
                 continue
             if y not in by_yahoo:
-                by_yahoo[y] = {"ticker": "", "name": "", "origenes": set()}
+                by_yahoo[y] = {
+                    "ticker": "",
+                    "name": "",
+                    "origenes": set(),
+                    "tipos": set(),
+                }
             o = by_yahoo[y]
             o["origenes"].add(label)
+            pt = str(r.get("positionType") or "").strip().lower()
+            if label == "Fondos" and not pt:
+                pt = "fund"
+            if label == "Criptos" and not pt:
+                pt = "crypto"
+            if pt:
+                o["tipos"].add(pt)
             t = str(r.get("ticker") or "").strip()
             n = str(r.get("name") or "").strip()
             if t and not o["ticker"]:
@@ -1082,20 +1125,48 @@ def get_universe_instruments_table() -> pd.DataFrame:
     _feed(load_data_fondos(), "Fondos")
     _feed(load_data_criptos(), "Criptos")
 
+    meta_map: dict[str, dict[str, str]] = {}
     with _get_db() as conn:
-        cur = conn.execute("SELECT ticker_Yahoo, isin FROM instrument_catalog")
-        isin_map = {str(a or "").strip(): str(b or "").strip() for a, b in cur.fetchall()}
+        cols = ["ticker_Yahoo", "isin", *CATALOG_META_COLUMNS]
+        try:
+            cur = conn.execute(
+                f'SELECT {", ".join(cols)} FROM instrument_catalog'
+            )
+            for row in cur.fetchall():
+                y = str(row[0] or "").strip()
+                if not y:
+                    continue
+                meta_map[y] = {
+                    "isin": str(row[1] or "").strip(),
+                    **{
+                        CATALOG_META_COLUMNS[i]: str(row[2 + i] or "").strip()
+                        for i in range(len(CATALOG_META_COLUMNS))
+                    },
+                }
+        except sqlite3.OperationalError:
+            cur = conn.execute("SELECT ticker_Yahoo, isin FROM instrument_catalog")
+            for a, b in cur.fetchall():
+                meta_map[str(a or "").strip()] = {
+                    "isin": str(b or "").strip(),
+                    **{k: "" for k in CATALOG_META_COLUMNS},
+                }
 
     rows = []
     for y in sorted(by_yahoo.keys()):
         o = by_yahoo[y]
-        rows.append({
+        m = meta_map.get(y, {})
+        tipos = sorted(o.get("tipos") or [])
+        row = {
             "ticker_Yahoo": y,
             "ticker": o["ticker"],
             "name": o["name"],
-            "ISIN": isin_map.get(y, ""),
+            "ISIN": m.get("isin", ""),
             "Origen": ", ".join(sorted(o["origenes"])),
-        })
+            "position_types": ",".join(tipos),
+        }
+        for k in CATALOG_META_COLUMNS:
+            row[k] = m.get(k, "")
+        rows.append(row)
     return pd.DataFrame(rows)
 
 
@@ -1178,10 +1249,12 @@ def apply_global_instrument_update(
     ticker: str,
     name: str,
     isin: str,
+    meta: dict | None = None,
 ) -> tuple[bool, str]:
     """
     Actualiza ticker_Yahoo, ticker y name en movimientos, fondos, criptos y dividendos.
-    ISIN se guarda en instrument_catalog (por instrumento global). Si isin vacío, se elimina la fila del catálogo.
+    ISIN + metadatos de presentación se guardan en instrument_catalog (no afectan FIFO/fiscalidad
+    salvo el propio ISIN, que ya se usaba para identidad).
     """
     old_yahoo = (old_yahoo or "").strip()
     new_yahoo = (new_yahoo or "").strip()
@@ -1195,6 +1268,8 @@ def apply_global_instrument_update(
         return False, "Selecciona un instrumento válido."
     if not new_yahoo:
         return False, "Ticker Yahoo no puede estar vacío."
+
+    meta_n = normalize_catalog_meta(**(meta or {}))
 
     ok_id, msg_id = check_instrument_identity_available(
         ticker,
@@ -1238,17 +1313,18 @@ def apply_global_instrument_update(
         except sqlite3.OperationalError:
             pass
 
-        _init_instrument_catalog()
-        conn.execute(
-            "DELETE FROM instrument_catalog WHERE ticker_Yahoo IN (?, ?)",
-            (old_yahoo, new_yahoo),
-        )
-        if isin:
-            conn.execute(
-                "INSERT INTO instrument_catalog (ticker_Yahoo, isin) VALUES (?, ?)",
-                (new_yahoo, isin),
-            )
+        if new_yahoo != old_yahoo:
+            # Evitar fila huérfana con el Yahoo antiguo
+            try:
+                conn.execute(
+                    "DELETE FROM instrument_catalog WHERE ticker_Yahoo = ?",
+                    (old_yahoo,),
+                )
+            except sqlite3.OperationalError:
+                pass
         conn.commit()
+
+    upsert_instrument_catalog(new_yahoo, isin, meta=meta_n, delete_if_empty=True)
 
     load_data.clear()
     load_data_fondos.clear()
@@ -1260,6 +1336,21 @@ def apply_global_instrument_update(
     return True, f"Actualizado «{old_yahoo}» → datos guardados."
 
 
+def _catalog_set_isin_preserve_meta(ticker_yahoo: str, isin: str) -> None:
+    """Guarda ISIN en catálogo conservando metadatos de presentación (sector, etc.)."""
+    ty = str(ticker_yahoo or "").strip()
+    iso = _norm_isin_field(isin)
+    if not ty or not iso:
+        return
+    prev = get_instrument_catalog_row(ty)
+    upsert_instrument_catalog(
+        ty,
+        iso,
+        meta={k: prev.get(k, "") for k in CATALOG_META_COLUMNS},
+        delete_if_empty=False,
+    )
+
+
 def _ensure_spinoff_catalog_isins(df: pd.DataFrame | None) -> None:
     """Rellena instrument_catalog con ISIN de hijas creadas por spin-off si aún no está guardado."""
     if df is None or df.empty or "type" not in df.columns:
@@ -1267,28 +1358,15 @@ def _ensure_spinoff_catalog_isins(df: pd.DataFrame | None) -> None:
     sp = df[df["type"].astype(str).str.strip().str.lower() == "spinoff"]
     if sp.empty:
         return
-    _init_instrument_catalog()
-    with _get_db() as conn:
-        changed = False
-        for _, r in sp.iterrows():
-            ty = str(r.get("switchBuyPosition") or "").strip()
-            iso = _norm_isin_field(str(r.get("spinOffBuyPosition") or ""))
-            if not ty or not iso:
-                continue
-            row = conn.execute(
-                "SELECT isin FROM instrument_catalog WHERE ticker_Yahoo = ? LIMIT 1",
-                (ty,),
-            ).fetchone()
-            if row and str(row[0] or "").strip():
-                continue
-            conn.execute("DELETE FROM instrument_catalog WHERE ticker_Yahoo = ?", (ty,))
-            conn.execute(
-                "INSERT INTO instrument_catalog (ticker_Yahoo, isin) VALUES (?, ?)",
-                (ty, iso),
-            )
-            changed = True
-        if changed:
-            conn.commit()
+    for _, r in sp.iterrows():
+        ty = str(r.get("switchBuyPosition") or "").strip()
+        iso = _norm_isin_field(str(r.get("spinOffBuyPosition") or ""))
+        if not ty or not iso:
+            continue
+        prev = get_instrument_catalog_row(ty)
+        if str(prev.get("isin") or "").strip():
+            continue
+        _catalog_set_isin_preserve_meta(ty, iso)
 
 
 def _num_to_csv(val):
@@ -3813,6 +3891,101 @@ def _distribucion_agregar_acciones_etf_fondos_mismo_isin_o_nombre(enr: pd.DataFr
     return pd.concat([left, merged_n], ignore_index=True)
 
 
+_DISTRIBUCION_SIN_CLASIFICAR = "Sin clasificar"
+
+# (etiqueta UI, columna catálogo o "empresa" especial)
+_DISTRIBUCION_AGRUPAR_POR: tuple[tuple[str, str], ...] = (
+    ("Empresa", "empresa"),
+    ("Sector", "sector"),
+    ("Industria", "industry"),
+    ("Región", "region"),
+    ("País", "country"),
+    ("Clase de activo", "asset_class"),
+)
+
+
+def _distribucion_catalog_meta_map() -> dict[str, dict[str, str]]:
+    """ticker_Yahoo → metadatos de presentación (vacío si no hay fila)."""
+    _init_instrument_catalog()
+    out: dict[str, dict[str, str]] = {}
+    with _get_db() as conn:
+        cols = ["ticker_Yahoo", *CATALOG_META_COLUMNS]
+        try:
+            for row in conn.execute(f'SELECT {", ".join(cols)} FROM instrument_catalog'):
+                y = str(row[0] or "").strip()
+                if not y:
+                    continue
+                out[y] = {
+                    CATALOG_META_COLUMNS[i]: str(row[1 + i] or "").strip()
+                    for i in range(len(CATALOG_META_COLUMNS))
+                }
+        except sqlite3.OperationalError:
+            pass
+    return out
+
+
+def _distribucion_attach_catalog_meta(enr: pd.DataFrame) -> pd.DataFrame:
+    """Añade columnas _cat_* desde instrument_catalog (solo presentación)."""
+    if enr.empty:
+        return enr
+    mmap = _distribucion_catalog_meta_map()
+    out = enr.copy()
+    yh = (
+        out["Ticker_Yahoo"].astype(str).str.strip()
+        if "Ticker_Yahoo" in out.columns
+        else pd.Series([""] * len(out), index=out.index)
+    )
+    for k in CATALOG_META_COLUMNS:
+        out[f"_cat_{k}"] = [
+            (mmap.get(y) or {}).get(k, "") for y in yh.tolist()
+        ]
+    return out
+
+
+def _distribucion_agregar_por_etiqueta(enr: pd.DataFrame, label_col: str) -> pd.DataFrame:
+    """
+    Colapsa filas por una etiqueta de catálogo (sector, región…).
+    Vacío → «Sin clasificar». Solo presentación; no toca FIFO.
+    """
+    if enr.empty:
+        return enr
+    d = enr.copy()
+    if label_col not in d.columns:
+        d[label_col] = ""
+    d["_lbl"] = [
+        (str(v).strip() if str(v).strip() else _DISTRIBUCION_SIN_CLASIFICAR)
+        for v in d[label_col].tolist()
+    ]
+    d["_vm"] = pd.to_numeric(d.get("Valor Mercado €"), errors="coerce").fillna(0.0)
+    d["_inv"] = pd.to_numeric(d.get("Inversion €"), errors="coerce").fillna(0.0)
+    if "Div_EUR" not in d.columns:
+        d["Div_EUR"] = 0.0
+    d["_div"] = pd.to_numeric(d["Div_EUR"], errors="coerce").fillna(0.0)
+    pieces: list[dict] = []
+    for lbl, part in d.groupby("_lbl", sort=False):
+        vm = float(part["_vm"].sum())
+        inv = float(part["_inv"].sum())
+        pieces.append(
+            {
+                "Nombre": str(lbl),
+                "Ticker_Yahoo": "",
+                "Broker": "",
+                "Valor Mercado €": vm,
+                "Inversion €": inv,
+                "Div_EUR": float(part["_div"].sum()),
+                "Plusvalia €": vm - inv,
+                "_Grupo": part["_Grupo"].iloc[0] if "_Grupo" in part.columns and len(part) else "",
+            }
+        )
+    out = pd.DataFrame(pieces)
+    # Sin clasificar al final; resto por valor de mercado desc
+    out["_ord_sin"] = (out["Nombre"] == _DISTRIBUCION_SIN_CLASIFICAR).astype(int)
+    out = out.sort_values(
+        ["_ord_sin", "Valor Mercado €"], ascending=[True, False]
+    ).drop(columns=["_ord_sin"]).reset_index(drop=True)
+    return out
+
+
 def _distribucion_shell_sin_mercado(base_df: pd.DataFrame, precios_m: dict[str, float]) -> pd.DataFrame:
     """Filas listas para la vista Distribución sin descargar Yahoo; solo precios manuales si los hay."""
     positions = base_df.copy()
@@ -3973,14 +4146,15 @@ def _distribucion_donut_plot(labels: list[str], values: list[float], title: str)
 
 
 def _render_analisis_evolucion_mensual() -> None:
-    st.subheader("Evolución mensual")
-    st.caption(
+    titulo_con_ayuda(
+        "Evolución mensual",
         "**Valor mercado**: suma de (títulos × precio) en € al cierre; cada precio viene de Yahoo (o precio manual) "
         "más tipo de cambio BCE si la divisa no es EUR — **si no hay precio, esa línea no suma al mercado pero sí al coste**. "
         "**Coste posiciones**: coste remanente en € (FIFO / fondos / cripto) de lo que sigue abierto a esa fecha, "
         "no el total histórico ingresado en la cuenta. **No incluye activos «Otros» (warrants/derivados)** en este gráfico. "
         "Sin efectivo ni dividendos. Último día hábil del mes (tope hoy en el mes actual). "
-        "Datos en `cartera_snapshot_mes`; **solo se actualizan al pulsar recalcular**."
+        "Datos en `cartera_snapshot_mes`; **solo se actualizan al pulsar recalcular**.",
+        key="ayuda_evolucion_mensual",
     )
     fb = st.session_state.get("analisis_feedback")
     if fb:
@@ -4067,9 +4241,10 @@ def _render_analisis_evolucion_mensual() -> None:
                     f"Actualizados {n_meses} mes(es). Avisos: {detalle}",
                 )
             st.rerun()
-    st.caption(
+    ayuda(
         "Recomendado: **un mes cada vez** (menos tiempo de espera y menos riesgo de límites de Yahoo). "
-        "El desplegable sugiere el **primer mes vacío** desde ene. 2025; puedes cambiarlo a mano."
+        "El desplegable sugiere el **primer mes vacío** desde ene. 2025; puedes cambiarlo a mano.",
+        key="ayuda_evolucion_mes_recomendada",
     )
     if snaps.empty:
         st.info("Aún no hay filas guardadas. Calcula al menos un mes arriba para ver tabla y gráfico.")
@@ -4122,11 +4297,12 @@ def render_analisis_gp_ventas() -> None:
     """
     import plotly.graph_objects as go
 
-    st.subheader("G/P realizadas (ventas y permutas)")
-    st.caption(
+    titulo_con_ayuda(
+        "G/P realizadas (ventas y permutas)",
         "Una fila por **venta o salida** (sell / switch / cierre de opción). **Coste FIFO** y **valor transmisión fiscal** "
         "coinciden con **Fiscalidad** (base en EUR menos comisión e impuestos del movimiento). "
-        "**Total bruto**, **Comisión+imp.** y **Liquidación neta mov.** vienen del movimiento; si faltan en el CSV, pueden salir vacíos o 0."
+        "**Total bruto**, **Comisión+imp.** y **Liquidación neta mov.** vienen del movimiento; si faltan en el CSV, pueden salir vacíos o 0.",
+        key="ayuda_gp_realizadas",
     )
 
     df_acc = load_data()
@@ -4380,11 +4556,12 @@ def render_analisis_dividendos() -> None:
     """
     import plotly.graph_objects as go
 
-    st.subheader("Dividendos y cupones")
-    st.caption(
+    titulo_con_ayuda(
+        "Dividendos y cupones",
         "Importes en **EUR** (mismos conceptos que en **Movimientos → Dividendos**). "
         "**Por activo** suma por posición (ISIN o ticker Yahoo / ticker si no hay ISIN); el nombre en tabla/gráfico sale del **dividendo**, y si falta o es solo el ticker se completa con el **Catálogo** (mismos instrumentos que en movimientos, p. ej. `ABEA` → `ABEA.DE`). "
-        "Los gráficos por período comparan **total neto cobrado** y **total neto con devolución** (€)."
+        "Los gráficos por período comparan **total neto cobrado** y **total neto con devolución** (€).",
+        key="ayuda_analisis_dividendos",
     )
     div_df = load_dividendos()
     if div_df is None or div_df.empty:
@@ -4641,7 +4818,7 @@ def render_analisis_dividendos() -> None:
         )
         st.plotly_chart(fig_p, use_container_width=True)
     if len(gp) > top_n:
-        st.caption(f"Gráfico: **{top_n}** activos con mayor total neto con devolución; la tabla incluye todos.")
+        ayuda(f"Gráfico: **{top_n}** activos con mayor total neto con devolución; la tabla incluye todos.", key="ayuda_div_grafico_topn")
 
     fmt_p = {c: (lambda x, col=c: fmt_eur(x) if pd.notna(x) else "–") for c in tbl_show_p.columns if "€" in c}
     st.dataframe(tbl_show_p.style.format(fmt_p, na_rep="–"), use_container_width=True, hide_index=True)
@@ -4652,43 +4829,32 @@ def render_analisis_distribucion(df_acciones: pd.DataFrame) -> None:
     Distribución tipo Filios: tabla por posición y por tipo, con donut valor mercado / coste.
     G/P % sobre valor de mercado; dividendos en EUR por línea (totalBaseCurrency).
     """
-    st.subheader("Distribución")
-    st.caption(
+    titulo_con_ayuda(
+        "Distribución",
         "Misma cartera que **Cartera** (FIFO acciones, fondos, cripto). Sin warrants ni opciones; sin líneas con cantidad ~0. "
         "Las **cotizaciones** son las mismas que en Cartera (un solo «Actualizar» sirve para ambas vistas). "
         "Elige **Todos** o una clase (acciones, ETF, cripto, fondos). **G/P %** = plusvalía / valor de mercado. "
         "Dividendos: suma de **totalBaseCurrency** (€) por cuenta y ticker Yahoo. "
-        "**Cripto:** una fila por moneda (suma de cuentas). **Acciones / ETFs / fondos:** se agrupan por **empresa** "
-        "(alias opcional, núcleo de nombre p. ej. Tencent $/Hkd, o ISIN si no hay nombre útil). "
-        "Solo afecta a esta vista; FIFO/fiscal no cambian. Alias opcionales: `empresa_alias.json` en la carpeta de datos."
+        "**Agrupar por** usa empresa automática o etiquetas del **Catálogo** (sector, industria, región, país, clase). "
+        "Sin etiqueta → «Sin clasificar». Puts, calls y otros derivados no están en esta vista. "
+        "Solo presentación; FIFO/fiscal no cambian.",
+        key="ayuda_distribucion",
     )
     positions_full, sig_full = _ensure_cartera_enriched_session(df_acciones)
-    base = _distribucion_filtrar_lineas(positions_full.copy())
-    if base.empty:
+    base_all = _distribucion_filtrar_lineas(positions_full.copy())
+    if base_all.empty:
         st.info("No hay posiciones para distribuir.")
         return
-    base = base.copy()
-    base["_Grupo"] = base.apply(_distribucion_grupo_linea, axis=1)
-    base = base[base["_Grupo"].notna()].reset_index(drop=True)
-    if base.empty:
+    base_all = base_all.copy()
+    base_all["_Grupo"] = base_all.apply(_distribucion_grupo_linea, axis=1)
+    base_all = base_all[base_all["_Grupo"].notna()].reset_index(drop=True)
+    if base_all.empty:
         st.info("No hay posiciones en las clases mostradas (acciones, ETF, fondos, cripto).")
         return
     grupos_disp = sorted(
-        base["_Grupo"].dropna().unique().tolist(), key=lambda g: DISTRIBUCION_GRUPOS_CLASE.index(g) if g in DISTRIBUCION_GRUPOS_CLASE else 99
+        base_all["_Grupo"].dropna().unique().tolist(),
+        key=lambda g: DISTRIBUCION_GRUPOS_CLASE.index(g) if g in DISTRIBUCION_GRUPOS_CLASE else 99,
     )
-    sel_clase = st.radio(
-        "Clases a incluir",
-        options=["Todos", *DISTRIBUCION_GRUPOS_CLASE],
-        horizontal=True,
-        key="distrib_grupo_radio",
-        help="«Todos» muestra todas las clases con posiciones. Puts, calls y warrants no entran en esta vista.",
-    )
-    st.caption("Puts, calls y otros derivados no están en esta vista.")
-    grupos_sel = list(grupos_disp) if sel_clase == "Todos" else [sel_clase]
-    base = base[base["_Grupo"].isin(grupos_sel)].reset_index(drop=True)
-    if base.empty:
-        st.info("No hay posiciones con la selección actual.")
-        return
 
     precios_m = load_precios_manuales()
     car = st.session_state.get("cartera_enriched")
@@ -4707,26 +4873,60 @@ def render_analisis_distribucion(df_acciones: pd.DataFrame) -> None:
             st.rerun()
 
     if can_use_cartera:
-        enr = _distribucion_merge_mercado_desde_cartera(base, car)
-        _distribucion_reaplicar_precios_manuales(enr, precios_m)
         upd = st.session_state.get("cartera_enriched_updated_at")
         if upd:
             try:
                 dtu = _parse_cotiz_updated_at(upd)
                 st.caption(
-                    f"Cotizaciones del {dtu.strftime('%d/%m/%Y %H:%M')} (mismas que en Cartera). "
-                    "Pulsa **Actualizar cotizaciones** aquí o en Cartera para refrescar."
+                    f"Cotizaciones del {dtu.strftime('%d/%m/%Y %H:%M')} (mismas que en Cartera)."
                 )
             except Exception:
-                st.caption("Pulsa **Actualizar cotizaciones** aquí o en Cartera para refrescar.")
+                pass
         else:
-            st.caption("Cotizaciones cargadas (Cartera). Pulsa **Actualizar cotizaciones** para refrescar.")
+            st.caption("Cotizaciones cargadas (Cartera).")
     else:
-        enr = _distribucion_shell_sin_mercado(base, precios_m)
         st.info(
             "Aún no hay cotizaciones en sesión para esta cartera. "
             "Pulsa **Actualizar cotizaciones** en **Cartera** o el botón de arriba: valdrá para ambas vistas."
         )
+
+    # Controles seleccionables juntos (clase / agrupación / gráficos)
+    sel_clase = st.radio(
+        "Clases a incluir",
+        options=["Todos", *DISTRIBUCION_GRUPOS_CLASE],
+        horizontal=True,
+        key="distrib_grupo_radio",
+        help="«Todos» muestra todas las clases con posiciones. Puts, calls y warrants no entran en esta vista.",
+    )
+    agrupar_labels = [t[0] for t in _DISTRIBUCION_AGRUPAR_POR]
+    agrupar_sel = st.radio(
+        "Agrupar por",
+        options=agrupar_labels,
+        index=0,
+        horizontal=True,
+        key="distrib_agrupar_por",
+        help="Empresa = agrupación automática (nombre/ISIN/alias). El resto usa el Catálogo.",
+    )
+    modo_graf = st.radio(
+        "Gráficos (agrupación y por tipo)",
+        ["Valor de mercado", "Total invertido"],
+        horizontal=True,
+        key="distribucion_modo_grafana",
+    )
+    use_mercado = modo_graf == "Valor de mercado"
+    agrupar_key = dict(_DISTRIBUCION_AGRUPAR_POR).get(agrupar_sel, "empresa")
+
+    grupos_sel = list(grupos_disp) if sel_clase == "Todos" else [sel_clase]
+    base = base_all[base_all["_Grupo"].isin(grupos_sel)].reset_index(drop=True)
+    if base.empty:
+        st.info("No hay posiciones con la selección actual.")
+        return
+
+    if can_use_cartera:
+        enr = _distribucion_merge_mercado_desde_cartera(base, car)
+        _distribucion_reaplicar_precios_manuales(enr, precios_m)
+    else:
+        enr = _distribucion_shell_sin_mercado(base, precios_m)
 
     div_agg = _distribucion_dividendos_eur_por_linea(load_dividendos())
     if not div_agg.empty:
@@ -4736,27 +4936,37 @@ def render_analisis_distribucion(df_acciones: pd.DataFrame) -> None:
     enr["Div_EUR"] = pd.to_numeric(enr["Div_EUR"], errors="coerce").fillna(0.0)
     enr = _distribucion_agregar_cripto_por_activo(enr)
     enr = _distribucion_agregar_acciones_etf_fondos_mismo_broker_ticker(enr)
-    enr = _distribucion_agregar_acciones_etf_fondos_mismo_isin_o_nombre(enr)
+    enr = _distribucion_attach_catalog_meta(enr)
 
-    vm = pd.to_numeric(enr.get("Valor Mercado €"), errors="coerce")
-    inv = pd.to_numeric(enr.get("Inversion €"), errors="coerce").fillna(0.0)
+    if agrupar_key == "empresa":
+        enr_view = _distribucion_agregar_acciones_etf_fondos_mismo_isin_o_nombre(enr)
+        pos_labels = enr_view.get("Nombre", enr_view.get("Ticker_Yahoo", "")).astype(str)
+        titulo_bloque = "Cartera por empresa"
+    else:
+        enr_view = _distribucion_agregar_por_etiqueta(enr, f"_cat_{agrupar_key}")
+        pos_labels = enr_view["Nombre"].astype(str)
+        titulo_bloque = f"Cartera por {agrupar_sel.lower()}"
+
+    vm = pd.to_numeric(enr_view.get("Valor Mercado €"), errors="coerce")
+    inv = pd.to_numeric(enr_view.get("Inversion €"), errors="coerce").fillna(0.0)
     gp = vm - inv
     tot_vm = float(np.nansum(vm))
     tot_inv = float(np.nansum(inv))
     pct_vm = np.where(tot_vm > 1e-9, (vm / tot_vm) * 100.0, np.nan)
     pct_inv = np.where(tot_inv > 1e-9, (inv / tot_inv) * 100.0, np.nan)
     pct_gp_m = np.where((vm.abs() > 1e-12) & (~pd.isna(vm)), (gp / vm) * 100.0, np.nan)
+    div_col = pd.to_numeric(enr_view.get("Div_EUR"), errors="coerce").fillna(0.0)
 
     tbl = pd.DataFrame(
         {
-            "Posición": enr.get("Nombre", enr.get("Ticker_Yahoo", "")).astype(str),
+            "Posición": pos_labels,
             "Vlr mercado (€)": vm,
             "Vlr mercado (%)": pct_vm,
             "Tot inv + com/imp (€)": inv,
             "Tot inv + com/imp (%)": pct_inv,
             "G/P n/realiz (€)": gp,
             "G/P n/realiz (%)": pct_gp_m,
-            "Tot dividendo (€)": enr["Div_EUR"],
+            "Tot dividendo (€)": div_col,
         }
     )
     tot_row = pd.DataFrame(
@@ -4769,24 +4979,16 @@ def render_analisis_distribucion(df_acciones: pd.DataFrame) -> None:
                 "Tot inv + com/imp (%)": 100.0 if tot_inv > 1e-9 else np.nan,
                 "G/P n/realiz (€)": tot_vm - tot_inv,
                 "G/P n/realiz (%)": ((tot_vm - tot_inv) / tot_vm * 100.0) if abs(tot_vm) > 1e-9 else np.nan,
-                "Tot dividendo (€)": float(enr["Div_EUR"].sum()),
+                "Tot dividendo (€)": float(div_col.sum()),
             }
         ]
     )
     # TOTAL siempre arriba (Streamlit no fija filas al scroll; queda visible al abrir la tabla)
     tbl_disp = pd.concat([tot_row, tbl], ignore_index=True)
 
-    modo_graf = st.radio(
-        "Gráficos (por posición y por tipo)",
-        ["Valor de mercado", "Total invertido"],
-        horizontal=True,
-        key="distribucion_modo_grafana",
-    )
-    use_mercado = modo_graf == "Valor de mercado"
-
     c1, c2 = st.columns([1.25, 1.0])
     with c1:
-        st.markdown("**Cartera por posición**")
+        st.markdown(f"**{titulo_bloque}**")
         sty = tbl_disp.style.format(
             {
                 "Vlr mercado (€)": lambda x: fmt_eur(x) if not (isinstance(x, float) and pd.isna(x)) else "–",
@@ -4810,9 +5012,13 @@ def render_analisis_distribucion(df_acciones: pd.DataFrame) -> None:
     with c2:
         vals = vm.fillna(0.0).tolist()
         if use_mercado:
-            _distribucion_donut_plot(tbl["Posición"].tolist(), vals, "Distribución — valor mercado")
+            _distribucion_donut_plot(
+                tbl["Posición"].tolist(), vals, f"Por {agrupar_sel.lower()} — valor mercado"
+            )
         else:
-            _distribucion_donut_plot(tbl["Posición"].tolist(), inv.tolist(), "Distribución — total invertido")
+            _distribucion_donut_plot(
+                tbl["Posición"].tolist(), inv.tolist(), f"Por {agrupar_sel.lower()} — total invertido"
+            )
 
     agg = (
         enr.groupby("_Grupo", as_index=False)
@@ -6276,7 +6482,7 @@ def main() -> None:
 
     CONFIG_PATH_FILE = Path("/data/data_path_override.txt")
     with st.sidebar.expander("⚙️ Ruta de datos (configurar)"):
-        st.caption("Por defecto: /share/cartera_final. Reinicia el add-on tras cambiar.")
+        ayuda("Por defecto: /share/cartera_final. Reinicia el add-on tras cambiar.", key="ayuda_ruta_datos")
         current_override = CONFIG_PATH_FILE.read_text().strip() if CONFIG_PATH_FILE.exists() else ""
         new_path = st.text_input(
             "Ruta (ej. /share/cartera_final, /config)",
@@ -6300,11 +6506,12 @@ def main() -> None:
                 st.error(f"No se pudo guardar: {e}")
 
     with st.sidebar.expander("Mantenimiento"):
-        st.caption(
+        ayuda(
             f"Fuente de verdad: base SQLite (`{Path(DB_PATH).name}`). "
             "El backup descarga una copia completa (movimientos, dividendos, catálogo, etc.). "
             "Guárdala fuera del servidor; para restaurar, sustituye el fichero `.db` en la carpeta de datos "
-            "(o pide restaurar desde la UI más adelante)."
+            "(o pide restaurar desde la UI más adelante).",
+            key="ayuda_backup_db",
         )
         st.caption("**Backup:**")
         if st.button("Crear backup de la base de datos", key="btn_prep_db_backup", type="primary"):
@@ -6341,17 +6548,58 @@ def main() -> None:
 
     if vista == "Catálogo":
         st.header("Catálogo de instrumentos")
-        st.caption(
+        ayuda(
             "ISIN es **global** por ticker Yahoo (clave de cotización). "
             "Ticker, nombre y Yahoo se escriben en **todos** los movimientos y dividendos que compartan ese Yahoo. "
-            "No se actualizan referencias en campos de permuta (switch) que apunten a otro texto."
+            "Clase, sector, industria, región, país, empresa y tags son solo para Análisis (no afectan FIFO ni fiscalidad). "
+            "**Puts y calls no aparecen** en este listado.",
+            key="ayuda_catalogo",
         )
         uni = get_universe_instruments_table()
         if uni.empty:
             st.info("No hay instrumentos en movimientos.")
         else:
             _CAT_PLACEHOLDER = "—— Elige instrumento ——"
-            uni_pick = uni.copy()
+            _CAT_NONE = "— Sin clasificar —"
+            _CAT_NEW = "➕ Crear nuevo…"
+            _TIPO_OPTS = ["Todos", "Acciones", "ETFs", "Fondos", "Criptos"]
+
+            def _origen_parts(val: str) -> set[str]:
+                return {p.strip() for p in str(val or "").split(",") if p.strip()}
+
+            def _tipos_set(val: str) -> set[str]:
+                return {p.strip().lower() for p in str(val or "").split(",") if p.strip()}
+
+            def _row_match_tipo(row, tipo_sel: str) -> bool:
+                if tipo_sel == "Todos":
+                    return True
+                tipos = _tipos_set(row.get("position_types", ""))
+                origen = _origen_parts(row.get("Origen", ""))
+                if tipo_sel == "Acciones":
+                    if "etf" in tipos:
+                        return False
+                    return "stock" in tipos or "Acciones" in origen
+                if tipo_sel == "ETFs":
+                    return "etf" in tipos
+                if tipo_sel == "Fondos":
+                    return "Fondos" in origen or "fund" in tipos
+                if tipo_sel == "Criptos":
+                    return "Criptos" in origen or "crypto" in tipos
+                return True
+
+            tipo_sel = st.radio(
+                "Tipo de activo",
+                options=_TIPO_OPTS,
+                index=0,
+                horizontal=True,
+                key="cat_tipo_activo",
+            )
+            uni_f = uni[uni.apply(lambda r: _row_match_tipo(r, tipo_sel), axis=1)].copy()
+            if uni_f.empty:
+                st.info("No hay instrumentos para el filtro elegido.")
+                return
+
+            uni_pick = uni_f.copy()
             uni_pick["_sn"] = uni_pick["name"].fillna("").astype(str).str.strip().str.lower()
             uni_pick = uni_pick.sort_values(["_sn", "ticker_Yahoo"]).drop(columns=["_sn"])
             yahoo_ordered = uni_pick["ticker_Yahoo"].tolist()
@@ -6360,7 +6608,7 @@ def main() -> None:
             def _fmt_cat_row(opt: str) -> str:
                 if opt == _CAT_PLACEHOLDER:
                     return _CAT_PLACEHOLDER
-                r = uni.loc[uni["ticker_Yahoo"] == opt].iloc[0]
+                r = uni_f.loc[uni_f["ticker_Yahoo"] == opt].iloc[0]
                 nm = str(r.get("name") or "").strip() or "—"
                 t = str(r.get("ticker") or "").strip()
                 o = str(r.get("Origen") or "").strip()
@@ -6371,6 +6619,43 @@ def main() -> None:
                 tail = f" ({o})" if o else ""
                 return " · ".join(bits) + tail
 
+            def _creatable_label(label: str, current: str, pool: list[str], key: str, help_txt: str | None = None) -> str:
+                """Selectbox buscable + crear nuevo. Solo lista valores aún en uso (+ el actual si aplica)."""
+                cur = str(current or "").strip()
+                opts = [_CAT_NONE]
+                # Solo etiquetas vivas; el valor actual se incluye si sigue asignado a este instrumento.
+                for p in pool:
+                    if p not in opts:
+                        opts.append(p)
+                if cur and cur not in opts:
+                    # Valor huérfano en esta fila: se muestra para poder limpiarlo, no como «catálogo» general.
+                    opts.insert(1, cur)
+                opts.append(_CAT_NEW)
+                idx = opts.index(cur) if cur in opts else 0
+                choice = st.selectbox(
+                    label,
+                    opts,
+                    index=idx,
+                    key=key,
+                    help=help_txt,
+                )
+                if choice == _CAT_NEW:
+                    return st.text_input(
+                        f"Nuevo · {label}",
+                        value="",
+                        key=f"{key}_new",
+                        placeholder="Escribe el nombre…",
+                    ).strip()
+                if choice == _CAT_NONE:
+                    return ""
+                return str(choice).strip()
+
+            # Pools solo con etiquetas que siguen asignadas a algún instrumento (si se borra de todos, desaparece).
+            pool_ac = collect_catalog_label_pool(uni["asset_class"].tolist() if "asset_class" in uni.columns else [])
+            pool_sec = collect_catalog_label_pool(uni["sector"].tolist() if "sector" in uni.columns else [])
+            pool_ind = collect_catalog_label_pool(uni["industry"].tolist() if "industry" in uni.columns else [])
+            pool_reg = collect_catalog_label_pool(uni["region"].tolist() if "region" in uni.columns else [])
+            pool_cty = collect_catalog_label_pool(uni["country"].tolist() if "country" in uni.columns else [])
             sel = st.selectbox(
                 "Instrumento (busca por nombre, ticker o Yahoo)",
                 cat_options,
@@ -6379,10 +6664,11 @@ def main() -> None:
                 key="cat_instr_sel",
             )
             if sel != _CAT_PLACEHOLDER:
-                row = uni.loc[uni["ticker_Yahoo"] == sel].iloc[0]
-                st.caption(
+                row = uni_f.loc[uni_f["ticker_Yahoo"] == sel].iloc[0]
+                ayuda(
                     "Ticker, ticker Yahoo y nombre deben ser **únicos** respecto a otros instrumentos "
-                    "(mayúsculas/minúsculas no cuentan). En el mismo activo sí pueden coincidir entre sí."
+                    "(mayúsculas/minúsculas no cuentan). En el mismo activo sí pueden coincidir entre sí.",
+                    key="ayuda_catalogo_unicidad",
                 )
                 c1, c2 = st.columns(2)
                 with c1:
@@ -6393,6 +6679,70 @@ def main() -> None:
                     _orig_cat = str(row.get("Origen") or "")
                     _isin_lbl = "ISIN (obligatorio)" if _catalog_origen_requires_isin(_orig_cat) else "ISIN (opcional)"
                     ni = st.text_input(_isin_lbl, value=str(row.get("ISIN") or ""), key=f"cat_i_{sel}")
+
+                st.markdown("##### Clasificación (Análisis)")
+                ayuda(
+                    "Tú defines los nombres. Escribe en el desplegable para filtrar los ya creados, "
+                    "o elige **Crear nuevo…**.",
+                    key="ayuda_catalogo_etiquetas",
+                )
+                m1, m2, m3, m4 = st.columns(4)
+                with m1:
+                    nac = _creatable_label(
+                        "Clase de activo",
+                        str(row.get("asset_class") or ""),
+                        pool_ac,
+                        f"cat_ac_{sel}",
+                        "Ej. Acción, Fondo, Cripto, ETF…",
+                    )
+                    nsec = _creatable_label(
+                        "Sector",
+                        str(row.get("sector") or ""),
+                        pool_sec,
+                        f"cat_sec_{sel}",
+                    )
+                with m2:
+                    nind = _creatable_label(
+                        "Industria",
+                        str(row.get("industry") or ""),
+                        pool_ind,
+                        f"cat_ind_{sel}",
+                    )
+                    nreg = _creatable_label(
+                        "Región",
+                        str(row.get("region") or ""),
+                        pool_reg,
+                        f"cat_reg_{sel}",
+                    )
+                with m3:
+                    ncty = _creatable_label(
+                        "País",
+                        str(row.get("country") or ""),
+                        pool_cty,
+                        f"cat_cty_{sel}",
+                    )
+                    nccy = st.text_input(
+                        "Divisa exposición",
+                        value=str(row.get("currency_exposure") or ""),
+                        placeholder="EUR, USD…",
+                        key=f"cat_ccy_{sel}",
+                    )
+                with m4:
+                    nemp = st.text_input(
+                        "Empresa (id)",
+                        value=str(row.get("empresa_id") or ""),
+                        placeholder="tencent, byd…",
+                        help="Misma empresa en dual listings (p. ej. 0700.HK y TCEHY → tencent).",
+                        key=f"cat_emp_{sel}",
+                    )
+                    ntags = st.text_input(
+                        "Tags",
+                        value=str(row.get("tags") or ""),
+                        placeholder="ai, defence, gold",
+                        help="Hasta 5 etiquetas separadas por coma.",
+                        key=f"cat_tags_{sel}",
+                    )
+
                 if st.button("Guardar cambios", type="primary", key="cat_save"):
                     ni_st = (ni or "").strip()
                     ni_ok = _norm_isin_field(ni_st)
@@ -6402,7 +6752,23 @@ def main() -> None:
                         else:
                             st.error("El ISIN es obligatorio para instrumentos de Acciones o Fondos en el catálogo.")
                     else:
-                        ok, msg = apply_global_instrument_update(sel, ny.strip(), nt.strip(), nn.strip(), ni_st)
+                        ok, msg = apply_global_instrument_update(
+                            sel,
+                            ny.strip(),
+                            nt.strip(),
+                            nn.strip(),
+                            ni_st,
+                            meta={
+                                "asset_class": nac,
+                                "sector": nsec,
+                                "industry": nind,
+                                "region": nreg,
+                                "country": ncty,
+                                "currency_exposure": nccy,
+                                "empresa_id": nemp,
+                                "tags": ntags,
+                            },
+                        )
                         if ok:
                             st.success(msg)
                             st.rerun()
@@ -6411,11 +6777,23 @@ def main() -> None:
             else:
                 st.info("Selecciona un instrumento en el desplegable para cargar y editar sus datos.")
             st.subheader("Vista previa")
-            st.dataframe(
-                uni.sort_values("ticker_Yahoo").reset_index(drop=True),
-                use_container_width=True,
-                hide_index=True,
-            )
+            _prev_cols = [
+                "ticker_Yahoo",
+                "ticker",
+                "name",
+                "ISIN",
+                "Origen",
+                "asset_class",
+                "sector",
+                "industry",
+                "region",
+                "country",
+                "currency_exposure",
+                "empresa_id",
+                "tags",
+            ]
+            _prev = uni_f[[c for c in _prev_cols if c in uni_f.columns]].sort_values("ticker_Yahoo")
+            st.dataframe(_prev.reset_index(drop=True), use_container_width=True, hide_index=True)
         return
 
     if vista == "Análisis":
@@ -6552,7 +6930,7 @@ def main() -> None:
 
                 if not _form_propio:
                     # Paso 3: Posición (solo para compra, venta, split, stake reward; dividendos → pestaña Dividendos)
-                    st.caption("Elige una posición existente o crea una nueva.")
+                    ayuda("Elige una posición existente o crea una nueva.", key="ayuda_posicion_origen")
                     pos_origen = st.radio(
                         "¿La posición ya existe?",
                         ["Sí, elegir de la lista", "No, es una posición nueva"],
@@ -6600,7 +6978,7 @@ def main() -> None:
                             elif tipo_registro == "Opciones (Put/Call)":
                                 pc = st.radio("Put o Call", ["Put", "Call"], horizontal=True, key="opcion_pc_nuevo")
                                 position_type = "putOption" if pc == "Put" else "callOption"
-                                st.caption("Opción (primas; ejercicio ≠ compra/venta de acciones)")
+                                ayuda("Opción (primas; ejercicio ≠ compra/venta de acciones)", key="ayuda_opcion_primas")
                             else:
                                 st.caption(f"Tipo: **{tipo_nuevo}**")
                             if tipo_registro != "Fondos":
@@ -6647,11 +7025,11 @@ def main() -> None:
                                 )
                         elif tipo_registro == "Opciones (Put/Call)":
                             if op_type == "optionBuy":
-                                st.caption("Solo cortas abiertas (cierre con compra de prima), ordenadas A–Z.")
+                                ayuda("Solo cortas abiertas (cierre con compra de prima), ordenadas A–Z.", key="ayuda_opciones_cortas")
                             elif op_type == "optionSell":
-                                st.caption("Solo largas abiertas (cierre con venta de prima), ordenadas A–Z.")
+                                ayuda("Solo largas abiertas (cierre con venta de prima), ordenadas A–Z.", key="ayuda_opciones_largas")
                             else:
-                                st.caption("Solo opciones abiertas, ordenadas A–Z.")
+                                ayuda("Solo opciones abiertas, ordenadas A–Z.", key="ayuda_opciones_abiertas")
                         if not catalog_activo.empty:
                             for idx, (_, r) in enumerate(catalog_activo.iterrows()):
                                 lab = f"{r['ticker']} | {r['name']} ({r.get('positionCurrency', 'EUR')})"
@@ -6727,9 +7105,10 @@ def main() -> None:
 
                 # --- Formulario específico: Traspaso entre fondos (solo Fondos) ---
                 if tipo_registro == "Fondos" and op_type == "traspaso_fondos":
-                    st.caption(
+                    ayuda(
                         "Genera dos movimientos en Fondos: salida del fondo origen y entrada en el fondo destino (coste arrastrado, no tributa). "
-                        "Puedes indicar participaciones distintas en destino si el valor liquidativo no coincide entre fondos."
+                        "Puedes indicar participaciones distintas en destino si el valor liquidativo no coincide entre fondos.",
+                        key="ayuda_transfer_fondos",
                     )
                     fondos_options = ["—— Elige fondo origen ——"]
                     fondos_dest_options = ["—— Elige fondo destino ——", "➕ Nuevo fondo destino"]
@@ -6911,7 +7290,7 @@ def main() -> None:
                                                     st.error(f"Error al guardar: {e}")
                 # --- Formulario específico: Transferencia entre brokers (solo Acciones/ETFs) ---
                 elif tipo_registro in ("Acciones/ETFs", "Otros") and op_type == "brokerTransfer":
-                    st.caption("Transfiere títulos de una cuenta (broker) a otra. El coste se arrastra, no hay tributo.")
+                    ayuda("Transfiere títulos de una cuenta (broker) a otra. El coste se arrastra, no hay tributo.", key="ayuda_transfer_broker")
                     bt_pos_options = ["—— Elige posición ——"]
                     if not catalog_activo.empty:
                         for idx, (_, r) in enumerate(catalog_activo.iterrows()):
@@ -6986,7 +7365,7 @@ def main() -> None:
                                         st.error(f"Error al guardar: {e}")
                 # --- Formulario específico: Transferencia cripto a wallet (brokerTransfer) ---
                 elif tipo_registro == "Criptos" and op_type == "brokerTransfer":
-                    st.caption("Transfiere cripto de una cuenta (broker/wallet) a otra. La comisión, si la hay, se descuenta en origen.")
+                    ayuda("Transfiere cripto de una cuenta (broker/wallet) a otra. La comisión, si la hay, se descuenta en origen.", key="ayuda_transfer_cripto_cuenta")
                     ctf_options = ["—— Elige cripto ——"]
                     if not catalog_criptos.empty:
                         for _, r in catalog_criptos.iterrows():
@@ -7057,7 +7436,7 @@ def main() -> None:
                                     st.error(f"Error al guardar: {e}")
                 # --- Formulario específico: Permuta criptos (switch + switchBuy) ---
                 elif tipo_registro == "Criptos" and op_type == "switch":
-                    st.caption("Genera dos movimientos: salida de la cripto origen y entrada en la cripto destino.")
+                    ayuda("Genera dos movimientos: salida de la cripto origen y entrada en la cripto destino.", key="ayuda_swap_cripto")
                     cripto_options = ["—— Elige cripto origen ——"]
                     cripto_dest_options = ["—— Elige cripto destino ——", "➕ Nueva cripto destino"]
                     if not catalog_criptos.empty:
@@ -7603,9 +7982,10 @@ def main() -> None:
                                 op_exchange_rate = get_fx_rate_for_date(position_currency, op_date)
                                 if math.isnan(op_exchange_rate) or op_exchange_rate <= 0:
                                     op_exchange_rate = 1.0
-                                st.caption(
+                                ayuda(
                                     f"Tipo BCE (Frankfurter), EUR por 1 {position_currency}: **{op_exchange_rate:.4f}**. "
-                                    "Si no hubiera dato para ese día, se usa el último publicado. Activa el switch para otro valor o Yahoo (intradía)."
+                                    "Si no hubiera dato para ese día, se usa el último publicado. Activa el switch para otro valor o Yahoo (intradía).",
+                                    key="ayuda_fx_compra",
                                 )
                             else:
                                 if "op_fx_nuevo_pending" in st.session_state:
@@ -7819,17 +8199,7 @@ def main() -> None:
                                                 append_operation(new_row_spinoff)
                                                 load_data.clear()
                                                 if _child_ref and _iso_child:
-                                                    _init_instrument_catalog()
-                                                    with _get_db() as conn:
-                                                        conn.execute(
-                                                            "DELETE FROM instrument_catalog WHERE ticker_Yahoo = ?",
-                                                            (_child_ref,),
-                                                        )
-                                                        conn.execute(
-                                                            "INSERT INTO instrument_catalog (ticker_Yahoo, isin) VALUES (?, ?)",
-                                                            (_child_ref, _iso_child),
-                                                        )
-                                                        conn.commit()
+                                                    _catalog_set_isin_preserve_meta(_child_ref, _iso_child)
                                                 if "nuevo_form_abierto" in st.session_state:
                                                     st.session_state["nuevo_form_abierto"] = False
                                                 _clear_form_nueva_operacion()
@@ -8009,17 +8379,7 @@ def main() -> None:
                                             load_data.clear()
                                             yk = (position_yahoo or position_ticker or "").strip()
                                             if yk and iso_final:
-                                                _init_instrument_catalog()
-                                                with _get_db() as conn:
-                                                    conn.execute(
-                                                        "DELETE FROM instrument_catalog WHERE ticker_Yahoo = ?",
-                                                        (yk,),
-                                                    )
-                                                    conn.execute(
-                                                        "INSERT INTO instrument_catalog (ticker_Yahoo, isin) VALUES (?, ?)",
-                                                        (yk, iso_final),
-                                                    )
-                                                    conn.commit()
+                                                _catalog_set_isin_preserve_meta(yk, iso_final)
                                             if "nuevo_form_abierto" in st.session_state:
                                                 st.session_state["nuevo_form_abierto"] = False
                                             _clear_form_nueva_operacion()
@@ -8257,17 +8617,7 @@ def main() -> None:
                                             load_data.clear()
                                         yk = (position_yahoo or position_ticker or "").strip()
                                         if yk and iso_final:
-                                            _init_instrument_catalog()
-                                            with _get_db() as conn:
-                                                conn.execute(
-                                                    "DELETE FROM instrument_catalog WHERE ticker_Yahoo = ?",
-                                                    (yk,),
-                                                )
-                                                conn.execute(
-                                                    "INSERT INTO instrument_catalog (ticker_Yahoo, isin) VALUES (?, ?)",
-                                                    (yk, iso_final),
-                                                )
-                                                conn.commit()
+                                            _catalog_set_isin_preserve_meta(yk, iso_final)
                                         if "nuevo_form_abierto" in st.session_state:
                                             st.session_state["nuevo_form_abierto"] = False
                                         _clear_form_nueva_operacion()
@@ -8452,7 +8802,7 @@ def main() -> None:
                             help="Solo con Origen «Todos». Vacío = todos.",
                         )
                     else:
-                        st.caption("Tipo de activo: usa el selector **Origen** arriba (Acciones, ETFs, …).")
+                        ayuda("Tipo de activo: usa el selector **Origen** arriba (Acciones, ETFs, …).", key="ayuda_filtro_tipo_activo")
 
                 fd_a, fd_b = st.columns(2)
                 with fd_a:
@@ -8743,9 +9093,10 @@ def main() -> None:
                     help="Todos los campos de la base de datos (Observación, spin-off, divisas, etc.), aunque estén vacíos.",
                 )
             with _exp_c3:
-                st.caption(
+                ayuda(
                     "El CSV completo incluye **Observación** y el resto de campos internos; "
-                    "la tabla en pantalla no cambia."
+                    "la tabla en pantalla no cambia.",
+                    key="ayuda_csv_completo",
                 )
 
             # Eliminar operaciones: tabla movimientos (acciones/ETFs/etc.) y movimientos_criptos
@@ -8848,7 +9199,7 @@ def main() -> None:
 
         with tab_div:
             st.subheader("Dividendos")
-            st.caption("Solo puedes registrar dividendos de posiciones que ya tengas en la cartera (elige de la lista).")
+            ayuda("Solo puedes registrar dividendos de posiciones que ya tengas en la cartera (elige de la lista).", key="ayuda_nuevo_dividendo")
             div_catalog = get_ticker_catalog(df)
             if div_catalog.empty:
                 st.info("No hay posiciones en la cartera. Añade primero operaciones de compra para poder registrar dividendos.")
@@ -8916,9 +9267,10 @@ def main() -> None:
                             div_exchange_rate = get_fx_rate_for_date(div_ccy_sel, div_date)
                             if math.isnan(div_exchange_rate) or div_exchange_rate <= 0:
                                 div_exchange_rate = 1.0
-                            st.caption(
+                            ayuda(
                                 f"Tipo BCE (Frankfurter), EUR por 1 {div_ccy_sel}: **{div_exchange_rate:.4f}**. "
-                                "Si no hubiera dato para ese día, se usa el último publicado."
+                                "Si no hubiera dato para ese día, se usa el último publicado.",
+                                key="ayuda_fx_div",
                             )
                         else:
                             if "div_fx_pending" in st.session_state:
@@ -9017,15 +9369,17 @@ def main() -> None:
                         if div_origin_ret_ccy > 0
                         else 0.0
                     )
-                    st.caption(
+                    ayuda(
                         f"**Doble imposición:** con retención en origen, «Impuesto satisf. en el extranjero» en CSV = importe **imputable** "
                         f"(mínimo entre retención real y **{_pct_tope_label:g}%** del bruto). "
                         f"{'El % lo defines abajo.' if mod_pct_recup else 'Interruptor desactivado → se usa **15%** del bruto.'} "
-                        "La retención **real** del bróker sigue en «Retención en origen»."
+                        "La retención **real** del bróker sigue en «Retención en origen».",
+                        key="ayuda_doble_imposicion",
                     )
-                    st.caption(
+                    ayuda(
                         "«Retención a realizar o devolver» = 19% bruto € − crédito imputable − retención destino €; "
-                        "«Total neto con devolución» = total neto cobrado € − esa cantidad."
+                        "«Total neto con devolución» = total neto cobrado € − esa cantidad.",
+                        key="ayuda_retencion_devolver",
                     )
 
                     div_description = st.text_area("Notas (opcional)", key="div_description", placeholder="", height=80)
@@ -9384,10 +9738,12 @@ def main() -> None:
         return
 
     if vista == "Intereses extranjero":
-        st.header("Intereses en el extranjero (P2P / crowdlending)")
-        st.caption(
+        titulo_con_ayuda(
+            "Intereses en el extranjero (P2P / crowdlending)",
             "Registro manual por **ejercicio** y **plataforma** (Mintos, Debitum, Maclear, …): intereses cobrados "
-            "en el extranjero, retención allí y, si aplica, retención en destino (p. ej. España). Los totales se incorporan a **Fiscalidad** del mismo año."
+            "en el extranjero, retención allí y, si aplica, retención en destino (p. ej. España). Los totales se incorporan a **Fiscalidad** del mismo año.",
+            key="ayuda_intereses_extranjero",
+            nivel="header",
         )
         df_ie = load_intereses_extranjero()
         anio_actual_ie = datetime.now().year
@@ -9417,7 +9773,7 @@ def main() -> None:
             with r2c1:
                 bonus_in = st.number_input("Bonus / promociones cobrados (€)", min_value=0.0, value=0.0, step=0.01, format="%.2f", key="ie_form_bonus")
             with r2c2:
-                st.caption("Los bonus se suman al **total cobrado en el extranjero** en Fiscalidad (junto al bruto de intereses).")
+                ayuda("Los bonus se suman al **total cobrado en el extranjero** en Fiscalidad (junto al bruto de intereses).", key="ayuda_bonus_p2p")
             notas_in = st.text_input("Notas (opcional)", key="ie_form_notas")
             add_ie = st.form_submit_button("Añadir registro", type="primary")
 
@@ -9603,9 +9959,10 @@ def main() -> None:
             "(fecha de venta o de cobro). Posiciones vivas = cartera actual (sin cortar por año).",
             key="fisc_ejercicio_year",
         )
-        st.caption(
+        ayuda(
             "El listado **crece con tus operaciones**. Si ves la venta en Movimientos pero no aquí, "
-            "comprueba que el año sea el de la **fecha de venta** (p. ej. 2025)."
+            "comprueba que el año sea el de la **fecha de venta** (p. ej. 2025).",
+            key="ayuda_fiscal_listado",
         )
 
         lots_df, sales_df, sales_detail_acc = compute_fifo_all(df)
@@ -9830,9 +10187,10 @@ def main() -> None:
                 unsafe_allow_html=True,
             )
             st.subheader("Dividendos y cupones")
-            st.caption(
+            ayuda(
                 "Dos bloques paralelos: **izquierda** = cupones e impuestos desde Filios; **derecha** = P2P (hoja Intereses extranjero). "
-                "Abajo: Σ bruto extranjero y Σ retenido en el extranjero (origen). Retenciones en destino: arriba en dividendos y en P2P."
+                "Abajo: Σ bruto extranjero y Σ retenido en el extranjero (origen). Retenciones en destino: arriba en dividendos y en P2P.",
+                key="ayuda_fiscal_bloques",
             )
             _filios_col, _p2p_col = st.columns([1.15, 1])
             with _filios_col:
@@ -10059,10 +10417,11 @@ def main() -> None:
 
         with tab_gp_activo:
             st.subheader("Dividendos y cupones por posición")
-            st.caption(
+            ayuda(
                 "Retención origen **real** = bruto − neto tras origen; "
                 "retención origen **imputable** = crédito fiscal (Filios: retentionReturned); "
-                "retención origen **no recuperable** = real − imputable."
+                "retención origen **no recuperable** = real − imputable.",
+                key="ayuda_fiscal_retencion",
             )
             if div_ejercicio.empty:
                 st.info("No hay dividendos en este ejercicio.")
@@ -10169,10 +10528,11 @@ def main() -> None:
 
         with tab_fifo_ventas:
             st.subheader("FIFO y ventas")
-            st.caption(
+            ayuda(
                 f"Vista unificada para la Renta **{ejercicio}**: **tramos** (detalle por lote consumido, Zergabidea), "
                 "**estado de lotes** (Vivo/Parcial/Agotado) y, al final, **ventas** y **posiciones vivas**. "
-                "Los filtros superiores aplican a tramos y lotes."
+                "Los filtros superiores aplican a tramos y lotes.",
+                key="ayuda_fiscal_vista",
             )
 
             det_base = (
@@ -10327,10 +10687,11 @@ def main() -> None:
 
             st.divider()
             st.markdown("### Apuntes declaración")
-            st.caption(
+            ayuda(
                 "Resumen agrupado de los tramos **visibles con los filtros actuales**. "
                 "Cada fila ≈ **un movimiento en Zergabidea** (tipo de activo + grupo de corrección + año de adquisición). "
-                "Los importes coinciden con la suma de §1 Tramos."
+                "Los importes coinciden con la suma de §1 Tramos.",
+                key="ayuda_fiscal_apuntes",
             )
             if det_base.empty:
                 st.info("No hay tramos en este ejercicio.")
@@ -10374,9 +10735,10 @@ def main() -> None:
 
             st.divider()
             st.markdown("### 1. Tramos del ejercicio")
-            st.caption(
+            ayuda(
                 "Una fila por tramo FIFO consumido en cada venta. Usa **Año adquisición** y **Corrección** "
-                "para preparar movimientos en Zergabidea."
+                "para preparar movimientos en Zergabidea.",
+                key="ayuda_fiscal_tramos",
             )
             if det_base.empty:
                 st.info("No hay tramos FIFO en este ejercicio.")
@@ -10475,9 +10837,10 @@ def main() -> None:
 
             st.divider()
             st.markdown("### 2. Estado de lotes")
-            st.caption(
+            ayuda(
                 "**Vivo**: sin consumir. **Parcial** (ámbar): parte vendida. **Agotado** (gris): todo consumido. "
-                "**Mismo año** = ✓ si compra y venta del ejercicio comparten año natural."
+                "**Mismo año** = ✓ si compra y venta del ejercicio comparten año natural.",
+                key="ayuda_fiscal_lotes",
             )
             if ledger_fifo.empty:
                 st.info("No hay datos de lotes para mostrar.")
@@ -10533,7 +10896,7 @@ def main() -> None:
 
             with st.expander("3. Ventas del ejercicio y posiciones vivas", expanded=False):
                 st.markdown("**Ventas (impacto fiscal FIFO)**")
-                st.caption(f"Solo ventas con **Fecha venta** en **{ejercicio}**.")
+                ayuda(f"Solo ventas con **Fecha venta** en **{ejercicio}**.", key="ayuda_fiscal_ventas_ejercicio")
                 if sales_ejercicio.empty:
                     st.info("No hay ventas en este ejercicio.")
                 else:
@@ -10606,13 +10969,14 @@ Agrupa tramos por **Venta #** + **Año adq.** si quieres una línea por grupo en
 
         with tab_regla_2m:
             st.subheader("Prueba: regla 2 meses (ISIN)")
-            st.caption(
+            ayuda(
                 "Para cada **venta en pérdida** del ejercicio (acciones/ETF y fondos, sin cripto), "
                 "se buscan **compras** (`buy` / `switchbuy`) con el **mismo ISIN** entre "
                 "**fecha de venta − 2 meses** y **fecha de venta + 2 meses** (meses naturales). "
                 "Solo se marca **revisión fuerte** si tras la venta **quedan títulos** del ISIN o hay **recompra** "
                 "en la ventana; una **liquidación total** sin recompras posteriores se etiqueta como **No — integración orientativa**. "
-                "Homogeneidad legal puede ser más amplia que el ISIN."
+                "Homogeneidad legal puede ser más amplia que el ISIN.",
+                key="ayuda_fiscal_regla",
             )
             regla_df = deteccion_regla_dos_meses_isin_alerts(
                 df,
@@ -10675,7 +11039,7 @@ Agrupa tramos por **Venta #** + **Año adq.** si quieres una línea por grupo en
             for i, acc in enumerate(brokers_detail):
                 with st.expander(f"**{acc['name']}**", expanded=False):
                     st.markdown("**Cuenta bróker o wallet**")
-                    st.caption("Nombre y país identifican la cuenta. Puedes crear tantas cuentas como quieras del mismo bróker.")
+                    ayuda("Nombre y país identifican la cuenta. Puedes crear tantas cuentas como quieras del mismo bróker.", key="ayuda_nueva_cuenta")
                     nombre_cuenta = st.text_input("Nombre de la cuenta", value=acc["name"], key=f"acc_name_{acc['id']}")
                     idx_pais = paises.index(acc["country"]) if acc["country"] in paises else 0
                     pais = st.selectbox("País", options=paises, index=idx_pais, key=f"acc_country_{acc['id']}")
@@ -10847,7 +11211,7 @@ Agrupa tramos por **Venta #** + **Año adq.** si quieres una línea por grupo en
             sin_cotiz.append((row.get("Broker"), t, row.get("Nombre", t), tipo))
     if sin_cotiz:
         with st.expander("📝 Precios manuales (posiciones sin cotización en Yahoo)", expanded=False):
-            st.caption("Introduce el precio actual en EUR para calcular valor de mercado y plusvalía.")
+            ayuda("Introduce el precio actual en EUR para calcular valor de mercado y plusvalía.", key="ayuda_precios_manuales")
             # Selector de tipo de activo
             tipos_presentes = set()
             for _, _, _, tipo in sin_cotiz:
@@ -11037,9 +11401,10 @@ Agrupa tramos por **Venta #** + **Año adq.** si quieres una línea por grupo en
     )
 
     if tipo_sel == "Todos" and _hay_opciones:
-        st.caption(
+        ayuda(
             "Puts y calls se excluyen del Valor cartera, G&P totales y G&P hoy "
-            "(elige «Puts» o «Calls» para verlas)."
+            "(elige «Puts» o «Calls» para verlas).",
+            key="ayuda_cartera_puts_calls",
         )
 
     c1, c2, c3, c4 = st.columns(4)
