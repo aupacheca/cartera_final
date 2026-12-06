@@ -75,7 +75,7 @@ from filios_core.isin import (
 )
 
 # Versión visible en PC y add-on. Al publicar el add-on, actualizar también cartera_final/config.yaml.
-APP_VERSION = "1.0.42"
+APP_VERSION = "1.0.43"
 
 
 
@@ -3391,6 +3391,19 @@ def load_cotizaciones_cache(signature: str) -> tuple[pd.DataFrame | None, str | 
         return None, None
 
 
+def load_cotizaciones_cache_last() -> tuple[pd.DataFrame | None, str | None]:
+    """Última caché en disco aunque la firma de cartera ya no coincida (precios stale)."""
+    if not Path(COTIZACIONES_CACHE_PATH).exists() or not Path(COTIZACIONES_META_PATH).exists():
+        return None, None
+    try:
+        with open(COTIZACIONES_META_PATH, encoding="utf-8") as f:
+            meta = json.load(f)
+        df = pd.read_pickle(COTIZACIONES_CACHE_PATH)
+        return df, meta.get("updated_at")
+    except Exception:
+        return None, None
+
+
 def save_cotizaciones_cache(df: pd.DataFrame, signature: str) -> None:
     """Guarda cotizaciones y metadatos en disco."""
     try:
@@ -3411,6 +3424,124 @@ def clear_cotizaciones_cache() -> None:
             Path(COTIZACIONES_META_PATH).unlink()
     except Exception:
         pass
+
+
+_STALE_PRICE_COLS = (
+    "Precio Actual",
+    "Cierre Previo",
+    "Moneda Yahoo",
+    "Precio Actual €",
+    "GyP hoy %",
+)
+
+
+def _recalc_valor_plusvalia_desde_precio(positions: pd.DataFrame) -> pd.DataFrame:
+    """Recalcula valor de mercado y plusvalía con títulos/coste actuales y precio (€) ya presente."""
+    out = positions.copy()
+    px = pd.to_numeric(out.get("Precio Actual €"), errors="coerce")
+    if "Precio Actual €" not in out.columns or px.isna().all():
+        # Fallback: si solo hay Precio Actual en EUR
+        px = pd.to_numeric(out.get("Precio Actual"), errors="coerce")
+        out["Precio Actual €"] = px
+    tit = pd.to_numeric(out.get("Titulos"), errors="coerce")
+    inv = pd.to_numeric(out.get("Inversion €"), errors="coerce")
+    out["Valor Mercado €"] = tit * px
+    out["Plusvalia €"] = out["Valor Mercado €"] - inv
+    out["Plusvalia %"] = np.where(
+        inv.abs() > 1e-12,
+        out["Plusvalia €"] / inv * 100.0,
+        np.nan,
+    )
+    gyp_pct = pd.to_numeric(out.get("GyP hoy %"), errors="coerce")
+    out["GyP hoy €"] = out["Valor Mercado €"] * gyp_pct / 100.0
+    return out
+
+
+def _merge_cotizaciones_stale(base: pd.DataFrame, cached: pd.DataFrame) -> pd.DataFrame:
+    """
+    Aplica precios de una cotización previa sobre la base actual (títulos/coste nuevos).
+    Posiciones nuevas quedan sin precio hasta «Actualizar cotizaciones».
+    """
+    if base is None or base.empty:
+        return base
+    if cached is None or cached.empty:
+        return base
+    keys = ["Broker", "Ticker_Yahoo"]
+    if any(k not in base.columns for k in keys) or any(k not in cached.columns for k in keys):
+        return base
+    price_cols = [c for c in _STALE_PRICE_COLS if c in cached.columns]
+    if not price_cols:
+        return base
+    out = base.copy()
+    for c in _MERGE_MKT_FROM_CARTERA:
+        if c in out.columns:
+            out = out.drop(columns=[c])
+    sub = cached[keys + price_cols].copy()
+    for k in keys:
+        sub[k] = sub[k].astype(str).str.strip()
+        out[k] = out[k].astype(str).str.strip()
+    sub = sub.drop_duplicates(subset=keys, keep="first")
+    out = out.merge(sub, on=keys, how="left")
+    return _recalc_valor_plusvalia_desde_precio(out)
+
+
+def _cartera_enriched_compatible(car: pd.DataFrame | None, base: pd.DataFrame) -> bool:
+    """True si el enriquecido corresponde a la misma cartera (misma firma)."""
+    if car is None or base is None or getattr(car, "empty", True) or base.empty:
+        return False
+    if len(car) != len(base):
+        return False
+    sig_b = _cotizaciones_signature(base)
+    if not sig_b:
+        return False
+    return _cotizaciones_signature(car) == sig_b
+
+
+def _hydrate_cartera_enriched(
+    positions_base: pd.DataFrame,
+) -> tuple[pd.DataFrame | None, str | None, bool]:
+    """
+    Obtiene cotizaciones en sesión/disco para la base actual.
+    Si la cartera cambió, reutiliza precios previos (stale) en lugar de vaciar.
+    Devuelve (enriched, updated_at, pendiente_actualizar).
+    """
+    if "cartera_enriched" not in st.session_state:
+        st.session_state["cartera_enriched"] = None
+    if "cartera_enriched_updated_at" not in st.session_state:
+        st.session_state["cartera_enriched_updated_at"] = None
+
+    sig = _cotizaciones_signature(positions_base)
+    enriched = st.session_state.get("cartera_enriched")
+    updated_at = st.session_state.get("cartera_enriched_updated_at")
+    # Solo «Actualizar cotizaciones» limpia el aviso; aquí solo se puede marcar pendiente.
+    pendiente = bool(st.session_state.get("cartera_cotiz_pendiente"))
+
+    if enriched is not None and not _cartera_enriched_compatible(enriched, positions_base):
+        enriched = _merge_cotizaciones_stale(positions_base, enriched)
+        pendiente = True
+        st.session_state["cartera_enriched"] = enriched
+
+    if enriched is None and sig:
+        cached_df, cached_at = load_cotizaciones_cache(sig)
+        if cached_df is not None and _cartera_enriched_compatible(cached_df, positions_base):
+            enriched = cached_df
+            updated_at = cached_at
+            pendiente = False
+        else:
+            cached_df, cached_at = load_cotizaciones_cache_last()
+            if cached_df is not None:
+                enriched = _merge_cotizaciones_stale(positions_base, cached_df)
+                updated_at = cached_at
+                pendiente = True
+        st.session_state["cartera_enriched"] = enriched
+        st.session_state["cartera_enriched_updated_at"] = updated_at
+
+    st.session_state["cartera_cotiz_pendiente"] = pendiente
+    return (
+        st.session_state.get("cartera_enriched"),
+        st.session_state.get("cartera_enriched_updated_at"),
+        pendiente,
+    )
 
 
 def load_precios_manuales() -> dict[str, float]:
@@ -4067,34 +4198,23 @@ def _distribucion_merge_mercado_desde_cartera(base: pd.DataFrame, car: pd.DataFr
 
 
 def _ensure_cartera_enriched_session(df_acciones: pd.DataFrame) -> tuple[pd.DataFrame, str]:
-    """Igual que la vista Cartera: base unificada, firma y carga en sesión desde disco si aplica."""
+    """Igual que la vista Cartera: base unificada, firma y carga/reuso de cotizaciones (también stale)."""
     positions_full = positions_base_cartera_unificada(df_acciones)
-    if "cartera_enriched" not in st.session_state:
-        st.session_state["cartera_enriched"] = None
-    if "cartera_enriched_updated_at" not in st.session_state:
-        st.session_state["cartera_enriched_updated_at"] = None
-    if "Tipo activo" in positions_full.columns:
-        tipos_all = positions_full["Tipo activo"].astype(str).str.strip().str.lower()
-        if (tipos_all == "crypto").any():
-            st.session_state["cartera_enriched"] = None
-            st.session_state["cartera_enriched_updated_at"] = None
+    _hydrate_cartera_enriched(positions_full)
     sig_full = _cotizaciones_signature(positions_full)
-    if st.session_state["cartera_enriched"] is None and sig_full:
-        cached_df, cached_at = load_cotizaciones_cache(sig_full)
-        if cached_df is not None and len(cached_df) == len(positions_full):
-            st.session_state["cartera_enriched"] = cached_df
-            st.session_state["cartera_enriched_updated_at"] = cached_at
     return positions_full, sig_full
 
 
 def _cartera_enriched_alineado_con_base(
     car: pd.DataFrame | None, positions_full: pd.DataFrame, sig_full: str
 ) -> bool:
+    """True si hay precios utilizables (alineados o stale ya fusionados sobre la base)."""
     if car is None or positions_full.empty or not sig_full:
         return False
-    if len(car) != len(positions_full):
+    if "Valor Mercado €" not in getattr(car, "columns", []):
         return False
-    return _cotizaciones_signature(car) == sig_full
+    # Tras merge stale, la firma debe coincidir con la base actual
+    return _cartera_enriched_compatible(car, positions_full)
 
 
 def _distribucion_dividendos_eur_por_linea(div_df: pd.DataFrame) -> pd.DataFrame:
@@ -4868,13 +4988,26 @@ def render_analisis_distribucion(df_acciones: pd.DataFrame) -> None:
                     positions_full.copy(), manual_prices=precios_m
                 )
                 st.session_state["cartera_enriched_updated_at"] = _now_madrid_iso()
+                st.session_state["cartera_cotiz_pendiente"] = False
                 if sig_full:
                     save_cotizaciones_cache(st.session_state["cartera_enriched"], sig_full)
             st.rerun()
 
+    cotiz_pendiente = bool(st.session_state.get("cartera_cotiz_pendiente"))
     if can_use_cartera:
         upd = st.session_state.get("cartera_enriched_updated_at")
-        if upd:
+        if cotiz_pendiente:
+            when = ""
+            if upd:
+                try:
+                    when = f" (última: {_parse_cotiz_updated_at(upd).strftime('%d/%m/%Y %H:%M')})"
+                except Exception:
+                    when = ""
+            st.warning(
+                f"Hay cambios en la cartera desde la última cotización{when}. "
+                "Se muestran precios anteriores; pulsa **Actualizar cotizaciones** para refrescar."
+            )
+        elif upd:
             try:
                 dtu = _parse_cotiz_updated_at(upd)
                 st.caption(
@@ -11081,25 +11214,9 @@ Agrupa tramos por **Venta #** + **Año adq.** si quieres una línea por grupo en
         st.info("No hay posiciones abiertas en la cartera.")
         return
 
-    # Cotizaciones: caché en disco + sesión; actualizar solo al pulsar el botón
+    # Cotizaciones: caché en disco + sesión; si la cartera cambia, se reusan precios previos
     cotiz_signature = _cotizaciones_signature(positions_base)
-    if "cartera_enriched" not in st.session_state:
-        st.session_state["cartera_enriched"] = None
-    if "cartera_enriched_updated_at" not in st.session_state:
-        st.session_state["cartera_enriched_updated_at"] = None
-    # Si hemos introducido posiciones de criptos, forzamos a recalcular (para evitar arrastrar caché antigua sin coste).
-    if "Tipo activo" in positions_base.columns:
-        tipos_all = positions_base["Tipo activo"].astype(str).str.strip().str.lower()
-        if (tipos_all == "crypto").any():
-            st.session_state["cartera_enriched"] = None
-            st.session_state["cartera_enriched_updated_at"] = None
-
-    # Si no hay datos en sesión, intentar cargar última cotización guardada
-    if st.session_state["cartera_enriched"] is None and cotiz_signature:
-        cached_df, cached_at = load_cotizaciones_cache(cotiz_signature)
-        if cached_df is not None and len(cached_df) == len(positions_base):
-            st.session_state["cartera_enriched"] = cached_df
-            st.session_state["cartera_enriched_updated_at"] = cached_at
+    _, _, cotiz_pendiente = _hydrate_cartera_enriched(positions_base)
 
     precios_manuales = load_precios_manuales()
 
@@ -11111,6 +11228,7 @@ Agrupa tramos por **Venta #** + **Año adq.** si quieres una línea por grupo en
                     positions_base.copy(), manual_prices=precios_manuales
                 )
                 st.session_state["cartera_enriched_updated_at"] = _now_madrid_iso()
+                st.session_state["cartera_cotiz_pendiente"] = False
                 if cotiz_signature:
                     save_cotizaciones_cache(st.session_state["cartera_enriched"], cotiz_signature)
             st.rerun()
@@ -11120,37 +11238,13 @@ Agrupa tramos por **Venta #** + **Año adq.** si quieres una línea por grupo en
             load_data_fondos.clear()
             if hasattr(load_data_criptos, "clear"):
                 load_data_criptos.clear()
-            clear_cotizaciones_cache()
+            # No borramos la caché de cotizaciones: se reutilizarán (stale) tras recargar movimientos
             st.session_state["cartera_enriched"] = None
             st.session_state["cartera_enriched_updated_at"] = None
             st.rerun()
 
-    # Si las posiciones base han cambiado (nº filas, brokers/tickers o inversión), invalidamos el enriquecido
-    inv_changed = False
-    if (
-        st.session_state["cartera_enriched"] is not None
-        and "Inversion €" in positions_base.columns
-        and "Inversion €" in st.session_state["cartera_enriched"].columns
-        and len(st.session_state["cartera_enriched"]) == len(positions_base)
-    ):
-        ce = st.session_state["cartera_enriched"]["Inversion €"].fillna(0).round(2)
-        pb = positions_base["Inversion €"].fillna(0).round(2)
-        inv_changed = not ce.equals(pb)
-    if (
-        st.session_state["cartera_enriched"] is not None
-        and (
-            len(st.session_state["cartera_enriched"]) != len(positions_base)
-            or set(st.session_state["cartera_enriched"]["Broker"].unique()) != set(positions_base["Broker"].unique())
-            or set(st.session_state["cartera_enriched"]["Ticker_Yahoo"].unique())
-            != set(positions_base["Ticker_Yahoo"].unique())
-            or inv_changed
-        )
-    ):
-        st.session_state["cartera_enriched"] = None
-        st.session_state["cartera_enriched_updated_at"] = None
-
     if st.session_state["cartera_enriched"] is None:
-        # Sin datos de mercado: mostramos posiciones con columnas vacías para precios
+        # Sin ninguna cotización previa: posiciones con columnas de mercado vacías
         positions = positions_base.copy()
         positions["Precio Actual"] = math.nan
         positions["Valor Mercado €"] = math.nan
@@ -11160,7 +11254,6 @@ Agrupa tramos por **Venta #** + **Año adq.** si quieres una línea por grupo en
         positions["GyP hoy €"] = math.nan
         positions["Moneda Yahoo"] = positions.get("Moneda Activo", "EUR")
         positions["Cierre Previo"] = math.nan
-        # Aplicar precios manuales si existen
         ticker_col = "Ticker_Yahoo" if "Ticker_Yahoo" in positions.columns else "Ticker"
         for idx, row in positions.iterrows():
             t = str(row.get(ticker_col) or "").strip()
@@ -11175,7 +11268,6 @@ Agrupa tramos por **Venta #** + **Año adq.** si quieres una línea por grupo en
         st.info("Pulsa **Actualizar cotizaciones** para cargar precios actuales y valor de mercado.")
     else:
         positions = st.session_state["cartera_enriched"].copy()
-        # Reaplicar precios manuales por si se añadieron nuevos (p. ej. warrants sin Yahoo)
         ticker_col = "Ticker_Yahoo" if "Ticker_Yahoo" in positions.columns else "Ticker"
         for idx, row in positions.iterrows():
             t = str(row.get(ticker_col) or "").strip()
@@ -11187,7 +11279,19 @@ Agrupa tramos por **Venta #** + **Año adq.** si quieres una línea por grupo en
                 inv = positions.at[idx, "Inversion €"]
                 positions.at[idx, "Plusvalia %"] = (positions.at[idx, "Plusvalia €"] / inv * 100) if inv and abs(inv) > 0 else math.nan
         updated_at = st.session_state.get("cartera_enriched_updated_at")
-        if updated_at:
+        if cotiz_pendiente:
+            when = ""
+            if updated_at:
+                try:
+                    when = f" (última: {_parse_cotiz_updated_at(updated_at).strftime('%d/%m/%Y %H:%M')})"
+                except Exception:
+                    when = ""
+            st.warning(
+                f"Hay cambios en la cartera desde la última cotización{when}. "
+                "Se muestran precios anteriores; pulsa **Actualizar cotizaciones** para refrescar "
+                "(posiciones nuevas pueden quedar sin precio)."
+            )
+        elif updated_at:
             try:
                 dt = _parse_cotiz_updated_at(updated_at)
                 st.caption(f"Cotizaciones del {dt.strftime('%d/%m/%Y %H:%M')}. Pulsa **Actualizar cotizaciones** para refrescar.")
