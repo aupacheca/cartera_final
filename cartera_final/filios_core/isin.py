@@ -2,13 +2,31 @@
 from __future__ import annotations
 
 import sqlite3
+from typing import Any
 
+from filios_core.catalog_meta import (
+    CATALOG_META_COLUMNS,
+    catalog_meta_has_values,
+    normalize_catalog_meta,
+)
 from filios_core.db import get_db
 from filios_core.util import safe_get as _safe_get
 
+# Columnas de metadatos (presentación). No las usa FIFO/fiscalidad.
+_CATALOG_META_DDL: tuple[tuple[str, str], ...] = (
+    ("asset_class", "TEXT"),
+    ("sector", "TEXT"),
+    ("industry", "TEXT"),
+    ("region", "TEXT"),
+    ("country", "TEXT"),
+    ("currency_exposure", "TEXT"),
+    ("empresa_id", "TEXT"),
+    ("tags", "TEXT"),
+)
+
 
 def _init_instrument_catalog() -> None:
-    """Tabla ISIN y metadatos globales por ticker_Yahoo (clave única de cotización)."""
+    """Tabla ISIN + metadatos de presentación por ticker_Yahoo (clave de cotización)."""
     with get_db() as conn:
         conn.execute(
             """
@@ -18,8 +36,102 @@ def _init_instrument_catalog() -> None:
             )
             """
         )
+        cols = {
+            str(r[1])
+            for r in conn.execute("PRAGMA table_info(instrument_catalog)").fetchall()
+        }
+        for name, typ in _CATALOG_META_DDL:
+            if name not in cols:
+                conn.execute(
+                    f'ALTER TABLE instrument_catalog ADD COLUMN "{name}" {typ}'
+                )
         conn.commit()
 
+
+def get_instrument_catalog_row(ticker_yahoo: str) -> dict[str, str]:
+    """Fila de catálogo (isin + meta) o dict vacío de campos."""
+    ty = str(ticker_yahoo or "").strip()
+    empty = {"isin": "", **{k: "" for k in CATALOG_META_COLUMNS}}
+    if not ty:
+        return empty
+    _init_instrument_catalog()
+    cols = ["isin", *CATALOG_META_COLUMNS]
+    with get_db() as conn:
+        try:
+            cur = conn.execute(
+                f'SELECT {", ".join(cols)} FROM instrument_catalog WHERE ticker_Yahoo = ? LIMIT 1',
+                (ty,),
+            )
+            row = cur.fetchone()
+        except sqlite3.OperationalError:
+            return empty
+    if not row:
+        return empty
+    out = {"isin": str(row[0] or "").strip()}
+    for i, k in enumerate(CATALOG_META_COLUMNS, start=1):
+        out[k] = str(row[i] or "").strip()
+    return out
+
+
+def upsert_instrument_catalog(
+    ticker_yahoo: str,
+    isin: str = "",
+    *,
+    meta: dict[str, Any] | None = None,
+    delete_if_empty: bool = True,
+) -> None:
+    """
+    Inserta/actualiza fila de catálogo. Si delete_if_empty y no hay ISIN ni meta, borra la fila.
+    Solo toca instrument_catalog (no movimientos).
+    """
+    ty = str(ticker_yahoo or "").strip()
+    if not ty:
+        return
+    isin_n = _norm_isin_field(isin) if isin else ""
+    # Permitir guardar ISIN vacío si venía ya normalizado fallido → vacío
+    if isin and not isin_n and str(isin).strip():
+        # Caller debe validar formato; aquí no insertamos basura
+        isin_n = ""
+    meta_n = normalize_catalog_meta(**(meta or {}))
+    _init_instrument_catalog()
+    with get_db() as conn:
+        if delete_if_empty and not isin_n and not catalog_meta_has_values(meta_n):
+            conn.execute(
+                "DELETE FROM instrument_catalog WHERE ticker_Yahoo = ?", (ty,)
+            )
+            conn.commit()
+            return
+        conn.execute(
+            """
+            INSERT INTO instrument_catalog (
+                ticker_Yahoo, isin, asset_class, sector, industry, region, country,
+                currency_exposure, empresa_id, tags
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(ticker_Yahoo) DO UPDATE SET
+                isin = excluded.isin,
+                asset_class = excluded.asset_class,
+                sector = excluded.sector,
+                industry = excluded.industry,
+                region = excluded.region,
+                country = excluded.country,
+                currency_exposure = excluded.currency_exposure,
+                empresa_id = excluded.empresa_id,
+                tags = excluded.tags
+            """,
+            (
+                ty,
+                isin_n,
+                meta_n["asset_class"],
+                meta_n["sector"],
+                meta_n["industry"],
+                meta_n["region"],
+                meta_n["country"],
+                meta_n["currency_exposure"],
+                meta_n["empresa_id"],
+                meta_n["tags"],
+            ),
+        )
+        conn.commit()
 
 def _looks_like_isin(code: str) -> bool:
     """ISIN estándar: 2 letras de país + 9 identificadores + dígito de control (12 alfanum)."""
