@@ -75,7 +75,7 @@ from filios_core.isin import (
 )
 
 # Versión visible en PC y add-on. Al publicar el add-on, actualizar también cartera_final/config.yaml.
-APP_VERSION = "1.0.43"
+APP_VERSION = "1.0.44"
 
 
 
@@ -4954,8 +4954,8 @@ def render_analisis_distribucion(df_acciones: pd.DataFrame) -> None:
         "Misma cartera que **Cartera** (FIFO acciones, fondos, cripto). Sin warrants ni opciones; sin líneas con cantidad ~0. "
         "Las **cotizaciones** son las mismas que en Cartera (un solo «Actualizar» sirve para ambas vistas). "
         "Elige **Todos** o una clase (acciones, ETF, cripto, fondos). **G/P %** = plusvalía / valor de mercado. "
-        "Dividendos: suma de **totalBaseCurrency** (€) por cuenta y ticker Yahoo. "
         "**Agrupar por** usa empresa automática o etiquetas del **Catálogo** (sector, industria, región, país, clase). "
+        "La fila **TOTAL** queda fija encima; la tabla de detalle se puede ordenar. "
         "Sin etiqueta → «Sin clasificar». Puts, calls y otros derivados no están en esta vista. "
         "Solo presentación; FIFO/fiscal no cambian.",
         key="ayuda_distribucion",
@@ -5061,12 +5061,6 @@ def render_analisis_distribucion(df_acciones: pd.DataFrame) -> None:
     else:
         enr = _distribucion_shell_sin_mercado(base, precios_m)
 
-    div_agg = _distribucion_dividendos_eur_por_linea(load_dividendos())
-    if not div_agg.empty:
-        enr = enr.merge(div_agg, on=["Broker", "Ticker_Yahoo"], how="left")
-    else:
-        enr["Div_EUR"] = 0.0
-    enr["Div_EUR"] = pd.to_numeric(enr["Div_EUR"], errors="coerce").fillna(0.0)
     enr = _distribucion_agregar_cripto_por_activo(enr)
     enr = _distribucion_agregar_acciones_etf_fondos_mismo_broker_ticker(enr)
     enr = _distribucion_attach_catalog_meta(enr)
@@ -5088,7 +5082,6 @@ def render_analisis_distribucion(df_acciones: pd.DataFrame) -> None:
     pct_vm = np.where(tot_vm > 1e-9, (vm / tot_vm) * 100.0, np.nan)
     pct_inv = np.where(tot_inv > 1e-9, (inv / tot_inv) * 100.0, np.nan)
     pct_gp_m = np.where((vm.abs() > 1e-12) & (~pd.isna(vm)), (gp / vm) * 100.0, np.nan)
-    div_col = pd.to_numeric(enr_view.get("Div_EUR"), errors="coerce").fillna(0.0)
 
     tbl = pd.DataFrame(
         {
@@ -5099,7 +5092,6 @@ def render_analisis_distribucion(df_acciones: pd.DataFrame) -> None:
             "Tot inv + com/imp (%)": pct_inv,
             "G/P n/realiz (€)": gp,
             "G/P n/realiz (%)": pct_gp_m,
-            "Tot dividendo (€)": div_col,
         }
     )
     tot_row = pd.DataFrame(
@@ -5112,36 +5104,13 @@ def render_analisis_distribucion(df_acciones: pd.DataFrame) -> None:
                 "Tot inv + com/imp (%)": 100.0 if tot_inv > 1e-9 else np.nan,
                 "G/P n/realiz (€)": tot_vm - tot_inv,
                 "G/P n/realiz (%)": ((tot_vm - tot_inv) / tot_vm * 100.0) if abs(tot_vm) > 1e-9 else np.nan,
-                "Tot dividendo (€)": float(div_col.sum()),
             }
         ]
     )
-    # TOTAL siempre arriba (Streamlit no fija filas al scroll; queda visible al abrir la tabla)
-    tbl_disp = pd.concat([tot_row, tbl], ignore_index=True)
 
     c1, c2 = st.columns([1.25, 1.0])
     with c1:
-        st.markdown(f"**{titulo_bloque}**")
-        sty = tbl_disp.style.format(
-            {
-                "Vlr mercado (€)": lambda x: fmt_eur(x) if not (isinstance(x, float) and pd.isna(x)) else "–",
-                "Vlr mercado (%)": "{:.2f}%".format,
-                "Tot inv + com/imp (€)": lambda x: fmt_eur(x) if not (isinstance(x, float) and pd.isna(x)) else "–",
-                "Tot inv + com/imp (%)": "{:.2f}%".format,
-                "G/P n/realiz (€)": lambda x: fmt_eur(x) if not (isinstance(x, float) and pd.isna(x)) else "–",
-                "G/P n/realiz (%)": "{:.2f}%".format,
-                "Tot dividendo (€)": lambda x: fmt_eur(x) if not (isinstance(x, float) and pd.isna(x)) else "–",
-            },
-            na_rep="–",
-        )
-
-        def _gpcolor(s: pd.Series) -> list[str]:
-            return [f"color: {_plusvalia_color_css(v)}; font-weight: 600" for v in s]
-
-        sty = sty.apply(_distribucion_highlight_total_row, axis=1)
-        sty = sty.apply(_gpcolor, subset=["G/P n/realiz (€)"], axis=0)
-        sty = sty.apply(_gpcolor, subset=["G/P n/realiz (%)"], axis=0)
-        st.dataframe(sty, use_container_width=True, hide_index=True)
+        _distribucion_render_tabla_con_total_fijo(titulo_bloque, tbl, tot_row)
     with c2:
         vals = vm.fillna(0.0).tolist()
         if use_mercado:
@@ -5159,10 +5128,9 @@ def render_analisis_distribucion(df_acciones: pd.DataFrame) -> None:
             {
                 "Valor Mercado €": lambda s: float(pd.to_numeric(s, errors="coerce").sum()),
                 "Inversion €": lambda s: float(pd.to_numeric(s, errors="coerce").sum()),
-                "Div_EUR": "sum",
             }
         )
-        .rename(columns={"_Grupo": "Tipo", "Valor Mercado €": "vm", "Inversion €": "inv", "Div_EUR": "div"})
+        .rename(columns={"_Grupo": "Tipo", "Valor Mercado €": "vm", "Inversion €": "inv"})
     )
     _ord_map = {g: i for i, g in enumerate(DISTRIBUCION_GRUPOS_CLASE)}
     agg["_ord"] = agg["Tipo"].map(lambda x: _ord_map.get(str(x), 99))
@@ -5183,7 +5151,6 @@ def render_analisis_distribucion(df_acciones: pd.DataFrame) -> None:
             "Tot inv + com/imp (%)": agg["pct_inv"],
             "G/P n/realiz (€)": agg["gp"],
             "G/P n/realiz (%)": agg["pct_gp_m"],
-            "Tot dividendo (€)": agg["div"],
         }
     )
     tot_row2 = pd.DataFrame(
@@ -5196,39 +5163,13 @@ def render_analisis_distribucion(df_acciones: pd.DataFrame) -> None:
                 "Tot inv + com/imp (%)": 100.0 if t_inv2 > 1e-9 else np.nan,
                 "G/P n/realiz (€)": t_vm2 - t_inv2,
                 "G/P n/realiz (%)": ((t_vm2 - t_inv2) / t_vm2 * 100.0) if abs(t_vm2) > 1e-9 else np.nan,
-                "Tot dividendo (€)": float(agg["div"].sum()),
             }
         ]
     )
-    tbl2_disp = pd.concat([tot_row2, tbl2], ignore_index=True)
 
     c3, c4 = st.columns([1.25, 1.0])
     with c3:
-        st.markdown("**Cartera por tipo de posición**")
-        sty2 = tbl2_disp.style.format(
-            {
-                "Vlr mercado (€)": lambda x: fmt_eur(x) if not (isinstance(x, float) and pd.isna(x)) else "–",
-                "Vlr mercado (%)": "{:.2f}%".format,
-                "Tot inv + com/imp (€)": lambda x: fmt_eur(x) if not (isinstance(x, float) and pd.isna(x)) else "–",
-                "Tot inv + com/imp (%)": "{:.2f}%".format,
-                "G/P n/realiz (€)": lambda x: fmt_eur(x) if not (isinstance(x, float) and pd.isna(x)) else "–",
-                "G/P n/realiz (%)": "{:.2f}%".format,
-                "Tot dividendo (€)": lambda x: fmt_eur(x) if not (isinstance(x, float) and pd.isna(x)) else "–",
-            },
-            na_rep="–",
-        )
-        sty2 = sty2.apply(_distribucion_highlight_total_row, axis=1)
-        sty2 = sty2.apply(
-            lambda s: [f"color: {_plusvalia_color_css(v)}; font-weight: 600" for v in s],
-            subset=["G/P n/realiz (€)"],
-            axis=0,
-        )
-        sty2 = sty2.apply(
-            lambda s: [f"color: {_plusvalia_color_css(v)}; font-weight: 600" for v in s],
-            subset=["G/P n/realiz (%)"],
-            axis=0,
-        )
-        st.dataframe(sty2, use_container_width=True, hide_index=True)
+        _distribucion_render_tabla_con_total_fijo("Cartera por tipo de posición", tbl2, tot_row2)
     with c4:
         if use_mercado:
             _distribucion_donut_plot(agg["Tipo"].tolist(), agg["vm"].tolist(), "Por tipo — valor mercado")
@@ -5263,11 +5204,49 @@ def _plusvalia_color_css(value: float | None) -> str:
 
 
 def _distribucion_highlight_total_row(row: pd.Series) -> list[str]:
-    """Resalta la fila TOTAL (primera) en tablas de Distribución."""
+    """Resalta la fila TOTAL en tablas de Distribución."""
     label = str(row.iloc[0] if len(row) else "").strip().upper()
     if label == "TOTAL":
         return ["background-color: rgba(100, 120, 150, 0.28); font-weight: 700"] * len(row)
     return [""] * len(row)
+
+
+_DISTRIBUCION_TBL_FMT = {
+    "Vlr mercado (€)": lambda x: fmt_eur(x) if not (isinstance(x, float) and pd.isna(x)) else "–",
+    "Vlr mercado (%)": "{:.2f}%".format,
+    "Tot inv + com/imp (€)": lambda x: fmt_eur(x) if not (isinstance(x, float) and pd.isna(x)) else "–",
+    "Tot inv + com/imp (%)": "{:.2f}%".format,
+    "G/P n/realiz (€)": lambda x: fmt_eur(x) if not (isinstance(x, float) and pd.isna(x)) else "–",
+    "G/P n/realiz (%)": "{:.2f}%".format,
+}
+
+
+def _distribucion_style_gp(sty):
+    def _gpcolor(s: pd.Series) -> list[str]:
+        return [f"color: {_plusvalia_color_css(v)}; font-weight: 600" for v in s]
+
+    sty = sty.apply(_gpcolor, subset=["G/P n/realiz (€)"], axis=0)
+    sty = sty.apply(_gpcolor, subset=["G/P n/realiz (%)"], axis=0)
+    return sty
+
+
+def _distribucion_render_tabla_con_total_fijo(
+    titulo: str,
+    tbl: pd.DataFrame,
+    tot_row: pd.DataFrame,
+) -> None:
+    """
+    TOTAL en dataframe aparte (queda fijo al ordenar) y debajo la tabla de detalle ordenable.
+    """
+    st.markdown(f"**{titulo}**")
+    sty_tot = tot_row.style.format(_DISTRIBUCION_TBL_FMT, na_rep="–")
+    sty_tot = sty_tot.apply(_distribucion_highlight_total_row, axis=1)
+    sty_tot = _distribucion_style_gp(sty_tot)
+    st.dataframe(sty_tot, use_container_width=True, hide_index=True)
+
+    sty = tbl.style.format(_DISTRIBUCION_TBL_FMT, na_rep="–")
+    sty = _distribucion_style_gp(sty)
+    st.dataframe(sty, use_container_width=True, hide_index=True)
 
 
 def _st_metric_colored(label: str, value_text: str, value_color_css: str) -> None:
